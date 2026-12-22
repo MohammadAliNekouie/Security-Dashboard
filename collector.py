@@ -13,16 +13,20 @@ ssh, last_login, mail, web, top, problems.
 
 import datetime as dt
 import fcntl
+import grp
 import ipaddress
 import json
 import os
+import pwd
 import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
-from collections import Counter
+import urllib.parse
+from collections import Counter, defaultdict
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -84,6 +88,13 @@ LOG_WINDOW_HOURS = 24
 COMMAND_TIMEOUT = 8
 MAIL_QUEUE_TIMEOUT = 12
 MAX_FAIL2BAN_IPS = 100
+
+WP_CACHE_FILE = Path("/run/security-collector-wp-cache.json")
+WP_CACHE_TTL_SECONDS = 1800  # 30 minutes for heavy WP-CLI checks
+WP_CLI_CANDIDATES = ("/usr/local/bin/wp", "/usr/bin/wp")
+
+# Optional explicit WordPress site overrides: {"domain": Path("/path/to/web")}
+WP_SITE_PATHS = {}
 
 IGNORED_POST_CODES = {"403", "404", "503"}
 
@@ -824,12 +835,80 @@ def build_problems(data):
             f"صف ایمیل: {data['mail']['queue']}",
         ])
 
-    for domain, stats in data["web"].items():
-        if stats["post"] > 50:
+    for domain, stats in data.get("web", {}).items():
+        if stats.get("post", 0) > 50:
             problems.append([
                 "warn",
                 f"تعداد POST موفق بالا روی {domain}: {stats['post']}",
             ])
+
+    wp_data = data.get("wordpress") or {}
+    for site in wp_data.get("sites", []):
+        dom = site.get("domain", "wordpress")
+        if site.get("upload_phps"):
+            problems.append([
+                "crit",
+                f"فایل PHP مشکوک در uploads سایت {dom}: {len(site['upload_phps'])} مورد",
+            ])
+        if site.get("webshell_hits"):
+            problems.append([
+                "crit",
+                f"احتمال بک‌دور/وب‌شل در {dom}: {len(site['webshell_hits'])} مورد",
+            ])
+        if site.get("core_integrity") == "modified":
+            problems.append([
+                "crit",
+                f"تغییر در فایل‌های هسته وردپرس {dom}",
+            ])
+        if site.get("recent_admins"):
+            problems.append([
+                "warn",
+                f"ادمین جدید در ۷ روز اخیر روی {dom}: {', '.join(site['recent_admins'])}",
+            ])
+        hardening = site.get("hardening") or {}
+        if hardening.get("config_world_readable"):
+            problems.append([
+                "warn",
+                f"دسترسی باز روی wp-config.php سایت {dom} ({hardening.get('config_perms', '')})",
+            ])
+        if hardening.get("debug_log_exposed"):
+            problems.append([
+                "warn",
+                f"فایل debug.log قابل دسترسی در {dom}",
+            ])
+        if hardening.get("backup_files_exposed"):
+            problems.append([
+                "warn",
+                f"فایل بکاپ/حساس در ریشه {dom}: {len(hardening['backup_files_exposed'])} مورد",
+            ])
+
+    wp_atk = data.get("wp_attacks") or {}
+    totals = wp_atk.get("totals") or {}
+    if totals.get("suspicious_200", 0) > 0:
+        problems.append([
+            "crit",
+            f"پاسخ HTTP 200 به درخواست حمله/اسکن وب: {totals['suspicious_200']} مورد",
+        ])
+    if totals.get("xmlrpc_200", 0) > 0:
+        problems.append([
+            "warn",
+            f"مسیر xmlrpc.php به درخواست POST پاسخ 200 داده است ({totals['xmlrpc_200']} بار)",
+        ])
+    elif totals.get("xmlrpc_post", 0) >= 20:
+        problems.append([
+            "warn",
+            f"حمله XML-RPC روی سایت‌ها: {totals['xmlrpc_post']} درخواست POST",
+        ])
+    if totals.get("blind_attacks", 0) >= 15:
+        problems.append([
+            "warn",
+            f"تلاش‌های حمله کور وب (SQLi/RCE/LFI/XSS): {totals['blind_attacks']} مورد",
+        ])
+    if totals.get("dir_bruteforce_ips", 0) > 0:
+        problems.append([
+            "warn",
+            f"اسکنرهای فعال دایرکتوری/آسیب‌پذیری وب: {totals['dir_bruteforce_ips']} IP",
+        ])
 
     return problems
 
@@ -854,32 +933,39 @@ def atomic_write(path, content):
     )
     temporary_path = Path(temporary_name)
 
+    # 5005 is client1 in ISPConfig
+    gid = 5005
     try:
+        import grp
+        gid = grp.getgrnam("client1").gr_gid
+    except Exception:
+        pass
+
+    try:
+        # تنظیم پرمیشن و مالکیت مستقیماً روی توصیف‌گر فایل قبل از نوشتن
+        try:
+            os.fchown(fd, 0, gid)
+            os.fchmod(fd, 0o640)
+        except Exception:
+            pass
+
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
+            if isinstance(content, str):
+                handle.write(content)
+            else:
+                json.dump(content, handle, ensure_ascii=False, separators=(",", ":"))
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
 
-        # Keep compatibility with the PHP/ISPConfig group.
-        try:
-            shutil.chown(temporary_path, user="root", group="client1")
-        except (LookupError, PermissionError):
-            # If the expected group is missing, retain root ownership.
-            shutil.chown(temporary_path, user="root")
-
-        # Apply mode after chown because chown may clear special mode bits.
-        os.chmod(temporary_path, 0o640)
+        # جایگزینی اتمیک
         os.replace(temporary_path, path)
 
-        # Persist the directory entry where supported.
+        # اعمال قطعی مجدد روی فایل نهایی
         try:
-            dir_fd = os.open(str(directory), os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError:
+            os.chown(str(path), 0, gid)
+            os.chmod(str(path), 0o640)
+        except Exception:
             pass
 
     finally:
@@ -888,6 +974,911 @@ def atomic_write(path, content):
         except OSError:
             pass
 
+# ---------------------------------------------------------------------------
+# WordPress security & intrusion audit
+# ---------------------------------------------------------------------------
+
+STANDARD_WP_ROOT_PHPS = {
+    "index.php",
+    "wp-activate.php",
+    "wp-blog-header.php",
+    "wp-comments-post.php",
+    "wp-config.php",
+    "wp-config-sample.php",
+    "wp-cron.php",
+    "wp-links-opml.php",
+    "wp-load.php",
+    "wp-login.php",
+    "wp-mail.php",
+    "wp-settings.php",
+    "wp-signup.php",
+    "wp-trackback.php",
+    "xmlrpc.php",
+    "wordfence-waf.php",
+}
+
+PHP_EXEC_EXTS = {".php", ".phtml", ".php5", ".php7", ".php8", ".phar"}
+
+SKIP_WALK_DIRS = {
+    ".git",
+    ".svn",
+    "node_modules",
+    "cache",
+    "wp-rocket-config",
+    "et-cache",
+    "litespeed",
+    "updraft",
+    "ai1wm-backups",
+}
+
+WEBSHELL_PATTERNS = [
+    ("eval_obfuscated", re.compile(
+        r"\beval\s*\(\s*(?:base64_decode|gzinflate|gzuncompress|str_rot13|rawurldecode)\s*\(",
+        re.IGNORECASE,
+    )),
+    ("dynamic_input_exec", re.compile(
+        r"(?:\$_(?:POST|GET|REQUEST|COOKIE)\s*\[[^\]]+\]\s*\(|"
+        r"\b(?:assert|create_function|system|exec|shell_exec|passthru|proc_open|popen)\s*\(\s*\$_(?:POST|GET|REQUEST|COOKIE))",
+        re.IGNORECASE,
+    )),
+    ("known_webshell_sig", re.compile(
+        r"(?:FilesMan|WSO\s+\d|c99shell|r57shell|b374k|Alfa-Team|IndoXploit|Mini\s*Shell)",
+        re.IGNORECASE,
+    )),
+    ("preg_eval_modifier", re.compile(
+        r"\bpreg_replace\s*\(\s*['\"][^'\"]*/e['\"]",
+        re.IGNORECASE,
+    )),
+]
+
+SENSITIVE_BACKUP_NAMES = {
+    "wp-config.php.bak",
+    "wp-config.php.old",
+    "wp-config.php.save",
+    "wp-config.php~",
+    "wp-config.txt",
+    ".env",
+    "phpinfo.php",
+    "info.php",
+    "backup.zip",
+    "backup.tar.gz",
+    "backup.sql",
+    "db.sql",
+    "dump.sql",
+    "database.sql",
+}
+
+
+def find_wp_cli():
+    found = shutil.which("wp")
+    if found:
+        return found
+    for candidate in WP_CLI_CANDIDATES:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def is_wordpress_dir(path):
+    return (
+        (path / "wp-includes" / "version.php").is_file()
+        and (
+            (path / "wp-config.php").is_file()
+            or (path.parent / "wp-config.php").is_file()
+            or (path / "wp-login.php").is_file()
+        )
+    )
+
+
+def discover_wp_sites():
+    """
+    Discover WordPress installations on the server across explicit WP_SITE_PATHS,
+    configured SITES, and ISPConfig /var/www/clients/*/*/web directories.
+    """
+    discovered = {}
+    seen_realpaths = set()
+
+    def register(domain, candidate_path, log_path=None):
+        try:
+            real = Path(os.path.realpath(candidate_path))
+        except OSError:
+            return
+        if not real.is_dir() or not is_wordpress_dir(real):
+            return
+        key = str(real)
+        if key in seen_realpaths:
+            return
+        seen_realpaths.add(key)
+        if log_path is None:
+            candidate_log = Path(f"/var/log/ispconfig/httpd/{domain}/access.log")
+            if candidate_log.is_file():
+                log_path = candidate_log
+        discovered[domain] = {"path": real, "log": log_path}
+
+    for domain, path in WP_SITE_PATHS.items():
+        register(domain, Path(path), SITES.get(domain))
+
+    for domain, log_path in SITES.items():
+        for candidate in (
+            Path(f"/var/www/{domain}/web"),
+            Path(f"/var/www/{domain}/public_html"),
+            Path(f"/var/www/{domain}"),
+        ):
+            register(domain, candidate, log_path)
+
+    # Scan /var/www/<domain>/web symlinks first so we learn clean domain names.
+    www_dir = Path("/var/www")
+    if www_dir.is_dir():
+        try:
+            for entry in sorted(www_dir.iterdir()):
+                if entry.name in {"clients", "apps", "html", "php-fcgi-scripts", "conf"}:
+                    continue
+                web_sub = entry / "web"
+                if web_sub.is_dir():
+                    register(entry.name, web_sub)
+                elif is_wordpress_dir(entry):
+                    register(entry.name, entry)
+        except OSError:
+            pass
+
+    # Fallback scan for any ISPConfig client site without a /var/www/<domain> symlink.
+    clients_dir = Path("/var/www/clients")
+    if clients_dir.is_dir():
+        try:
+            for web_sub in sorted(clients_dir.glob("*/*/web")):
+                if web_sub.is_dir():
+                    fallback_domain = f"{web_sub.parent.parent.name}/{web_sub.parent.name}"
+                    register(fallback_domain, web_sub)
+        except OSError:
+            pass
+
+    return discovered
+
+
+def parse_wp_version(wp_path):
+    ver_file = wp_path / "wp-includes" / "version.php"
+    try:
+        text = ver_file.read_text(encoding="utf-8", errors="replace")[:8192]
+        match = re.search(r"\$wp_version\s*=\s*['\"]([^'\"]+)['\"]", text)
+        return match.group(1) if match else "unknown"
+    except OSError:
+        return "unknown"
+
+
+def scan_file_for_webshell(file_path):
+    try:
+        with open(file_path, "rb") as handle:
+            raw = handle.read(65536)
+        text = raw.decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for rule_name, pattern in WEBSHELL_PATTERNS:
+        if pattern.search(text):
+            return rule_name
+    return None
+
+
+def inspect_wp_config(wp_path):
+    cfg = wp_path / "wp-config.php"
+    if not cfg.is_file() and (wp_path.parent / "wp-config.php").is_file():
+        cfg = wp_path.parent / "wp-config.php"
+
+    info = {
+        "disallow_file_edit": False,
+        "wp_debug": False,
+        "wp_debug_display": False,
+        "force_ssl_admin": False,
+        "config_perms": "-",
+        "config_world_readable": False,
+        "debug_log_exposed": (wp_path / "wp-content" / "debug.log").is_file(),
+        "install_php_exists": (wp_path / "wp-admin" / "install.php").is_file(),
+        "backup_files_exposed": [],
+    }
+
+    try:
+        st = cfg.stat()
+        mode = st.st_mode & 0o777
+        info["config_perms"] = f"{mode:04o}"
+        info["config_world_readable"] = bool(mode & 0o004)
+        text = cfg.read_text(encoding="utf-8", errors="replace")[:131072]
+        # Strip PHP line/block comments before checking defines.
+        cleaned = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
+        cleaned = re.sub(r"(?m)^\s*(?://|#).*$", "", cleaned)
+
+        def flag_true(const_name):
+            pat = rf"define\s*\(\s*['\"]{re.escape(const_name)}['\"]\s*,\s*(true|1)\s*\)"
+            return bool(re.search(pat, cleaned, re.IGNORECASE))
+
+        info["disallow_file_edit"] = flag_true("DISALLOW_FILE_EDIT")
+        info["wp_debug"] = flag_true("WP_DEBUG")
+        info["wp_debug_display"] = flag_true("WP_DEBUG_DISPLAY")
+        info["force_ssl_admin"] = flag_true("FORCE_SSL_ADMIN")
+    except OSError:
+        pass
+
+    exposed = []
+    for name in sorted(SENSITIVE_BACKUP_NAMES):
+        if (wp_path / name).exists():
+            exposed.append(name)
+    info["backup_files_exposed"] = exposed[:20]
+    return info
+
+
+def run_wp_cli(wp_bin, wp_path, owner_uid, owner_gid, args, timeout=25):
+    cmd = [wp_bin, f"--path={wp_path}", "--no-color", "--skip-packages"] + args
+    env = os.environ.copy()
+    env["HOME"] = "/tmp"
+    env["WP_CLI_CACHE_DIR"] = "/tmp/.wp-cli-cache"
+
+    if os.geteuid() == 0 and owner_uid == 0:
+        cmd.append("--allow-root")
+        preexec = None
+    elif os.geteuid() == 0 and owner_uid > 0:
+        def drop_privs():
+            os.setgid(owner_gid)
+            os.setuid(owner_uid)
+        preexec = drop_privs
+    else:
+        preexec = None
+
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            env=env,
+            preexec_fn=preexec,
+        )
+        return {
+            "ok": res.returncode == 0,
+            "stdout": res.stdout or "",
+            "stderr": res.stderr or "",
+            "returncode": res.returncode,
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "stdout": "", "stderr": "timeout", "returncode": -1}
+    except OSError as exc:
+        return {"ok": False, "stdout": "", "stderr": str(exc), "returncode": -1}
+
+
+def load_wp_cache():
+    try:
+        with open(WP_CACHE_FILE, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_wp_cache(cache):
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".wp-cache.", suffix=".tmp", dir=str(WP_CACHE_FILE.parent))
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(cache, handle, ensure_ascii=False)
+            os.replace(tmp_name, WP_CACHE_FILE)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+    except OSError:
+        pass
+
+
+def get_wp_cli_cached_audit(wp_bin, wp_path, owner_uid, owner_gid, cache, now_ts):
+    key = str(wp_path)
+    entry = cache.get(key)
+    if isinstance(entry, dict) and (now_ts - safe_int(entry.get("ts"))) < WP_CACHE_TTL_SECONDS:
+        return entry, False
+
+    result = {
+        "ts": now_ts,
+        "core_integrity": "unavailable",
+        "core_detail": "wp-cli not installed",
+        "core_modified_files": [],
+        "plugin_updates": 0,
+        "plugin_update_names": [],
+        "theme_updates": 0,
+        "admin_users": [],
+        "admin_count": 0,
+        "recent_admins": [],
+    }
+
+    if not wp_bin:
+        return result, False
+
+    # 1. Core checksums
+    cs = run_wp_cli(wp_bin, wp_path, owner_uid, owner_gid, ["core", "verify-checksums"], timeout=25)
+    combined_cs = (cs["stdout"] + "\n" + cs["stderr"]).strip()
+    if cs["ok"]:
+        result["core_integrity"] = "ok"
+        result["core_detail"] = cs["stdout"].strip()[:240] or "OK"
+    elif "doesn't verify against checksum" in combined_cs or "File should not exist" in combined_cs:
+        result["core_integrity"] = "modified"
+        bad_files = []
+        for line in combined_cs.splitlines():
+            if "Warning:" in line or "Error:" in line:
+                bad_files.append(line.strip()[:160])
+        result["core_modified_files"] = bad_files[:20]
+        result["core_detail"] = f"{len(bad_files)} مورد تغییر یا فایل اضافی در هسته"
+    else:
+        result["core_integrity"] = "error"
+        result["core_detail"] = (cs["stderr"] or cs["stdout"]).strip()[:200]
+
+    # 2. Plugin & theme updates
+    pl = run_wp_cli(
+        wp_bin, wp_path, owner_uid, owner_gid,
+        ["plugin", "list", "--update=available", "--field=name", "--format=json"],
+        timeout=20,
+    )
+    if pl["ok"]:
+        try:
+            names = json.loads(pl["stdout"] or "[]")
+            if isinstance(names, list):
+                result["plugin_updates"] = len(names)
+                result["plugin_update_names"] = [str(n) for n in names[:20]]
+        except json.JSONDecodeError:
+            pass
+
+    th = run_wp_cli(
+        wp_bin, wp_path, owner_uid, owner_gid,
+        ["theme", "list", "--update=available", "--field=name", "--format=json"],
+        timeout=20,
+    )
+    if th["ok"]:
+        try:
+            tnames = json.loads(th["stdout"] or "[]")
+            if isinstance(tnames, list):
+                result["theme_updates"] = len(tnames)
+        except json.JSONDecodeError:
+            pass
+
+    # 3. Admin users audit
+    us = run_wp_cli(
+        wp_bin, wp_path, owner_uid, owner_gid,
+        ["user", "list", "--role=administrator", "--fields=user_login,user_registered", "--format=json"],
+        timeout=15,
+    )
+    if us["ok"]:
+        try:
+            users = json.loads(us["stdout"] or "[]")
+            if isinstance(users, list):
+                result["admin_count"] = len(users)
+                result["admin_users"] = [str(u.get("user_login", "")) for u in users[:20]]
+                cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=7)
+                recent_admins = []
+                for u in users:
+                    reg = str(u.get("user_registered", "")).strip()
+                    if reg:
+                        try:
+                            reg_dt = dt.datetime.strptime(reg[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=dt.timezone.utc)
+                            if reg_dt >= cutoff:
+                                recent_admins.append(str(u.get("user_login", "")))
+                        except ValueError:
+                            pass
+                result["recent_admins"] = recent_admins[:10]
+        except json.JSONDecodeError:
+            pass
+
+    cache[key] = result
+    return result, True
+
+
+def audit_single_wp_site(domain, wp_path, wp_bin, cache, now_ts):
+    try:
+        st = wp_path.stat()
+        owner_uid, owner_gid = st.st_uid, st.st_gid
+        try:
+            owner_name = pwd.getpwuid(owner_uid).pw_name
+        except KeyError:
+            owner_name = str(owner_uid)
+    except OSError:
+        owner_uid, owner_gid, owner_name = 0, 0, "unknown"
+
+    wp_version = parse_wp_version(wp_path)
+    hardening = inspect_wp_config(wp_path)
+
+    upload_phps = []
+    unknown_root_phps = []
+    recent_phps = []
+    webshell_hits = []
+
+    # Check root directory for unknown PHP files.
+    try:
+        for entry in wp_path.iterdir():
+            if entry.is_file() and entry.suffix.lower() in PHP_EXEC_EXTS:
+                if entry.name not in STANDARD_WP_ROOT_PHPS:
+                    rel = entry.name
+                    unknown_root_phps.append(rel)
+                    hit = scan_file_for_webshell(entry)
+                    if hit:
+                        webshell_hits.append({"file": rel, "rule": hit, "in_uploads": False})
+    except OSError:
+        pass
+
+    # Bounded walk across WP tree for upload PHPs and recently changed PHPs.
+    cutoff_24h = now_ts - 86400
+    uploads_dir = wp_path / "wp-content" / "uploads"
+    scanned_files = 0
+    max_walk_files = 30000
+
+    for root, dirs, files in os.walk(wp_path, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in SKIP_WALK_DIRS]
+        root_path = Path(root)
+        in_uploads = root_path == uploads_dir or uploads_dir in root_path.parents
+        for fname in files:
+            scanned_files += 1
+            if scanned_files > max_walk_files:
+                break
+            ext = os.path.splitext(fname)[1].lower()
+            if ext not in PHP_EXEC_EXTS:
+                continue
+            fpath = root_path / fname
+            try:
+                rel = str(fpath.relative_to(wp_path))
+                mtime = fpath.stat().st_mtime
+            except (OSError, ValueError):
+                continue
+
+            is_hidden = fname.startswith(".")
+            suspicious_target = False
+            if in_uploads:
+                if len(upload_phps) < 30:
+                    upload_phps.append(rel)
+                suspicious_target = True
+
+            if mtime >= cutoff_24h or is_hidden:
+                if mtime >= cutoff_24h and len(recent_phps) < 50:
+                    recent_phps.append(rel)
+                suspicious_target = True
+
+            if suspicious_target and len(webshell_hits) < 30:
+                hit = scan_file_for_webshell(fpath)
+                if hit:
+                    webshell_hits.append({"file": rel, "rule": hit, "in_uploads": in_uploads})
+        if scanned_files > max_walk_files:
+            break
+
+    cli_info, cache_dirty = get_wp_cli_cached_audit(
+        wp_bin, wp_path, owner_uid, owner_gid, cache, now_ts
+    )
+
+    site_status = "ok"
+    if (
+        upload_phps
+        or webshell_hits
+        or cli_info.get("core_integrity") == "modified"
+    ):
+        site_status = "crit"
+    elif (
+        unknown_root_phps
+        or cli_info.get("recent_admins")
+        or hardening.get("config_world_readable")
+        or hardening.get("debug_log_exposed")
+        or hardening.get("backup_files_exposed")
+        or cli_info.get("plugin_updates", 0) > 0
+        or cli_info.get("theme_updates", 0) > 0
+    ):
+        site_status = "warn"
+
+    site_obj = {
+        "domain": domain,
+        "path": str(wp_path),
+        "owner": owner_name,
+        "wp_version": wp_version,
+        "wp_cli": bool(wp_bin),
+        "core_integrity": cli_info.get("core_integrity", "unavailable"),
+        "core_detail": cli_info.get("core_detail", ""),
+        "core_modified_files": cli_info.get("core_modified_files", []),
+        "upload_phps": upload_phps[:30],
+        "unknown_root_phps": unknown_root_phps[:30],
+        "recent_phps_24h": recent_phps[:30],
+        "recent_phps_24h_count": len(recent_phps),
+        "webshell_hits": webshell_hits[:30],
+        "admin_users": cli_info.get("admin_users", []),
+        "admin_count": cli_info.get("admin_count", 0),
+        "recent_admins": cli_info.get("recent_admins", []),
+        "plugin_updates": cli_info.get("plugin_updates", 0),
+        "plugin_update_names": cli_info.get("plugin_update_names", []),
+        "theme_updates": cli_info.get("theme_updates", 0),
+        "hardening": hardening,
+        "cache_age_s": max(0, now_ts - safe_int(cli_info.get("ts"), now_ts)),
+        "status": site_status,
+    }
+    return site_obj, cache_dirty
+
+
+def wp_security_audit(discovered_sites=None):
+    if discovered_sites is None:
+        discovered_sites = discover_wp_sites()
+    wp_bin = find_wp_cli()
+    cache = load_wp_cache()
+    now_ts = int(time.time())
+    dirty = False
+
+    sites_out = []
+    for domain, meta in discovered_sites.items():
+        site_obj, item_dirty = audit_single_wp_site(
+            domain, meta["path"], wp_bin, cache, now_ts
+        )
+        dirty = dirty or item_dirty
+        sites_out.append(site_obj)
+
+    if dirty:
+        save_wp_cache(cache)
+
+    summary = {
+        "site_count": len(sites_out),
+        "crit_sites": sum(1 for s in sites_out if s["status"] == "crit"),
+        "warn_sites": sum(1 for s in sites_out if s["status"] == "warn"),
+        "total_upload_phps": sum(len(s["upload_phps"]) for s in sites_out),
+        "total_webshell_hits": sum(len(s["webshell_hits"]) for s in sites_out),
+        "total_core_issues": sum(1 for s in sites_out if s["core_integrity"] == "modified"),
+        "total_recent_phps": sum(s["recent_phps_24h_count"] for s in sites_out),
+        "total_updates": sum(s["plugin_updates"] + s["theme_updates"] for s in sites_out),
+    }
+    return {"sites": sites_out, "summary": summary}
+
+
+# ---------------------------------------------------------------------------
+# Web attack, XML-RPC, scan & blind-attack indicator analysis
+# ---------------------------------------------------------------------------
+
+LOG_LINE_RE = re.compile(
+    r'^(?P<ip>\S+)\s+\S+\s+\S+\s+\[(?P<time>[^\]]+)\]\s+'
+    r'"(?P<method>[A-Z]+)\s+(?P<target>\S+)(?:\s+HTTP/[^"]*)?"\s+'
+    r'(?P<status>\d{3})\s+\S+'
+    r'(?:\s+"[^"]*"\s+"(?P<ua>[^"]*)")?'
+)
+
+SCANNER_UA_RE = re.compile(
+    r"(?:wpscan|nikto|sqlmap|nuclei|acunetix|nessus|openvas|masscan|zgrab|"
+    r"gobuster|dirbuster|ffuf|wfuzz|feroxbuster|httpx|zmeu|morfeus|havij|"
+    r"python-requests|go-http-client|libwww-perl|curl/|wget/)",
+    re.IGNORECASE,
+)
+
+LEGIT_BOT_UA_RE = re.compile(
+    r"(?:googlebot|bingbot|yandexbot|duckduckbot|applebot|slurp)",
+    re.IGNORECASE,
+)
+
+SENSITIVE_PROBE_RE = re.compile(
+    r"(?:/\.env\b|/\.git(?:/|$)|/wp-config\.php(?:~|\.bak|\.old|\.save|\.swp|\.txt)|"
+    r"/wp-content/debug\.log\b|/wp-admin/(?:install|setup-config)\.php\b|"
+    r"/wlwmanifest\.xml\b|/phpinfo(?:\.php)?\b|/phpmyadmin\b|/pma\b|/adminer|"
+    r"\.(?:sql|tar\.gz|tgz|bak|old)$)",
+    re.IGNORECASE,
+)
+
+WEBSHELL_PROBE_RE = re.compile(
+    r"/(?:shell|wso|alfa|c99|r57|b374k|up|fm|filemanager|eval-stdin|cmd|backdoor|"
+    r"xmrlpc|wp-22|wp-configs|mah|fx|gel4y|anon|marijuana)\.php\b|"
+    r"/wp-content/(?:uploads|themes|plugins)/[^?\s]*?(?:shell|wso|alfa|c99|b374k|timthumb|revslider)",
+    re.IGNORECASE,
+)
+
+BLIND_SQLI_RE = re.compile(
+    r"(?:\b(?:sleep|benchmark|pg_sleep|extractvalue|updatexml|dbms_pipe)\s*\(|"
+    r"\bwaitfor\s+delay\b|"
+    r"\bunion\s+(?:all\s+)?select\b|"
+    r"(?:^|[?&=\s])(?:'|\"|%27)\s*(?:or|and)\s+['\"]?\d+['\"]?\s*=\s*['\"]?\d+|"
+    r"\b(?:or|and)\s+1\s*=\s*1\b|"
+    r"/\*!|'\s*--)",
+    re.IGNORECASE,
+)
+
+BLIND_RCE_RE = re.compile(
+    r"(?:;\s*(?:wget|curl|bash|sh|nc|python|perl|php)\b|"
+    r"\|\s*(?:bash|sh|nc)\b|"
+    r"\$\((?:curl|wget|id|whoami|uname|cat)|"
+    r"`(?:curl|wget|id|whoami|cat)|"
+    r"/bin/(?:ba)?sh\b|"
+    r"\bcat\s+/etc/passwd\b|"
+    r"(?:^|[?&])(?:cmd|exec|command)=[^&]*(?:whoami|wget|curl|nslookup|ping))",
+    re.IGNORECASE,
+)
+
+LFI_TRAVERSAL_RE = re.compile(
+    r"(?:\.\./|\.\.\\|/etc/passwd\b|/etc/shadow\b|/proc/self/environ\b|"
+    r"php://(?:input|filter)|phar://|expect://|file:///)",
+    re.IGNORECASE,
+)
+
+SSRF_XXE_SSTI_RE = re.compile(
+    r"(?:\$\{jndi:|<!entity\b|\{\{\s*7\s*\*\s*7\s*\}\}|\{\{\s*config\b|"
+    r"169\.254\.169\.254)",
+    re.IGNORECASE,
+)
+
+XSS_PROBE_RE = re.compile(
+    r"(?:<script\b|javascript:|on(?:error|load|focus|mouseover)\s*=|document\.cookie)",
+    re.IGNORECASE,
+)
+
+STATIC_EXT_RE = re.compile(
+    r"\.(?:css|js|png|jpe?g|gif|webp|avif|svg|woff2?|ttf|eot|ico|map)(?:\?|$)",
+    re.IGNORECASE,
+)
+
+USER_ENUM_RE = re.compile(
+    r"(?:/wp-json/wp/v2/users\b|[?&]author=\d+\b)",
+    re.IGNORECASE,
+)
+
+
+def is_local_ip(ip_str):
+    if ip_str in {"127.0.0.1", "::1"}:
+        return True
+    try:
+        return ipaddress.ip_address(ip_str).is_loopback
+    except ValueError:
+        return False
+
+
+def shorten_target(target, limit=110):
+    clean = re.sub(r"[\x00-\x1f\x7f]", "", target)
+    return clean[:limit] + ("..." if len(clean) > limit else "")
+
+
+def web_attack_indicators(discovered_sites=None):
+    log_sources = dict(SITES)
+    if discovered_sites:
+        for domain, meta in discovered_sites.items():
+            if domain not in log_sources and meta.get("log"):
+                log_sources[domain] = meta["log"]
+
+    totals = Counter()
+    by_site = {}
+    ip_stats = {}  # (ip, site) -> {"count": int, "types": set, "last_target": str, "last_status": str}
+    recent_events = []
+    suspicious_200_events = []
+
+    for domain, path in log_sources.items():
+        if not path:
+            continue
+        lines = read_tail(path, WEB_TAIL_BYTES)[-WEB_LINES:]
+        site_counts = Counter()
+        site_403_404_by_ip = Counter()
+        parsed_count = 0
+
+        for line in lines:
+            match = LOG_LINE_RE.match(line)
+            if not match:
+                continue
+
+            parsed_count += 1
+            ip = match.group("ip")
+            raw_time = match.group("time")
+            method = match.group("method")
+            raw_target = match.group("target")
+            status = match.group("status")
+            ua = match.group("ua") or ""
+
+            time_short = raw_time.split(":", 1)[1].split(" ", 1)[0] if ":" in raw_time else raw_time[:16]
+            decoded_target = urllib.parse.unquote_plus(raw_target)
+            target_lower = decoded_target.lower()
+            path_only = target_lower.split("?", 1)[0]
+
+            categories = []
+
+            if path_only.endswith("/xmlrpc.php") or path_only == "/xmlrpc.php":
+                site_counts["xmlrpc"] += 1
+                totals["xmlrpc"] += 1
+                categories.append("xmlrpc")
+                if method == "POST":
+                    site_counts["xmlrpc_post"] += 1
+                    totals["xmlrpc_post"] += 1
+                    if status == "200":
+                        site_counts["xmlrpc_200"] += 1
+                        totals["xmlrpc_200"] += 1
+
+            if path_only.endswith("/wp-login.php") or path_only == "/wp-login.php":
+                site_counts["wp_login"] += 1
+                totals["wp_login"] += 1
+                if method == "POST":
+                    site_counts["wp_login_post"] += 1
+                    totals["wp_login_post"] += 1
+                    categories.append("wp_login")
+
+            if USER_ENUM_RE.search(decoded_target):
+                site_counts["user_enum"] += 1
+                totals["user_enum"] += 1
+                categories.append("user_enum")
+
+            if path_only.endswith("/wp-cron.php") and not is_local_ip(ip):
+                site_counts["wp_cron"] += 1
+                totals["wp_cron_abuse"] += 1
+                categories.append("wp_cron")
+
+            # Scans & probes
+            is_scan = False
+            if ua and not LEGIT_BOT_UA_RE.search(ua) and SCANNER_UA_RE.search(ua) and not is_local_ip(ip):
+                site_counts["scans"] += 1
+                totals["scans"] += 1
+                totals["scanner_ua"] += 1
+                is_scan = True
+                categories.append("scanner_ua")
+
+            if SENSITIVE_PROBE_RE.search(decoded_target):
+                if not is_scan:
+                    site_counts["scans"] += 1
+                    totals["scans"] += 1
+                totals["sensitive_probes"] += 1
+                is_scan = True
+                categories.append("sensitive_probe")
+
+            if WEBSHELL_PROBE_RE.search(decoded_target):
+                if not is_scan:
+                    site_counts["scans"] += 1
+                    totals["scans"] += 1
+                totals["webshell_probes"] += 1
+                is_scan = True
+                categories.append("webshell_probe")
+
+            # Blind attacks (checked on decoded target + UA)
+            inspect_blob = decoded_target + " " + urllib.parse.unquote_plus(ua)
+            blind_hit = False
+            if BLIND_SQLI_RE.search(inspect_blob):
+                site_counts["blind_sqli"] += 1
+                totals["blind_sqli"] += 1
+                blind_hit = True
+                categories.append("blind_sqli")
+            if BLIND_RCE_RE.search(inspect_blob):
+                site_counts["blind_rce"] += 1
+                totals["blind_rce"] += 1
+                blind_hit = True
+                categories.append("blind_rce")
+            if LFI_TRAVERSAL_RE.search(inspect_blob):
+                site_counts["lfi_traversal"] += 1
+                totals["lfi_traversal"] += 1
+                blind_hit = True
+                categories.append("lfi")
+            if SSRF_XXE_SSTI_RE.search(inspect_blob):
+                site_counts["ssrf_xxe_ssti"] += 1
+                totals["ssrf_xxe_ssti"] += 1
+                blind_hit = True
+                categories.append("ssrf_xxe_ssti")
+            if XSS_PROBE_RE.search(inspect_blob):
+                site_counts["xss"] += 1
+                totals["xss"] += 1
+                blind_hit = True
+                categories.append("xss")
+
+            if blind_hit:
+                site_counts["blind_attacks"] += 1
+                totals["blind_attacks"] += 1
+
+            # Track directory / 404 probing bursts per IP
+            if status in {"403", "404"} and not STATIC_EXT_RE.search(path_only) and not is_local_ip(ip):
+                site_403_404_by_ip[ip] += 1
+
+            # Critical: HTTP 200 returned to a sensitive/webshell probe or blind attack!
+            if status == "200" and (
+                blind_hit
+                or "webshell_probe" in categories
+                or "sensitive_probe" in categories
+            ):
+                site_counts["suspicious_200"] += 1
+                totals["suspicious_200"] += 1
+                suspicious_200_events.append({
+                    "time": time_short,
+                    "site": domain,
+                    "ip": ip,
+                    "method": method,
+                    "status": status,
+                    "category": ",".join(categories),
+                    "target": shorten_target(decoded_target),
+                })
+
+            if categories and not is_local_ip(ip):
+                key = (ip, domain)
+                rec = ip_stats.get(key)
+                if rec is None:
+                    rec = {"ip": ip, "site": domain, "count": 0, "types": set(), "last_target": "", "last_status": ""}
+                    ip_stats[key] = rec
+                rec["count"] += 1
+                rec["types"].update(categories)
+                rec["last_target"] = shorten_target(decoded_target, 70)
+                rec["last_status"] = status
+
+                recent_events.append({
+                    "time": time_short,
+                    "site": domain,
+                    "ip": ip,
+                    "method": method,
+                    "status": status,
+                    "category": ",".join(categories[:2]),
+                    "target": shorten_target(decoded_target, 90),
+                })
+
+        # Directory bruteforce IPs (>= 20 non-asset 403/404 responses)
+        brute_ips = [ip for ip, cnt in site_403_404_by_ip.items() if cnt >= 20]
+        totals["dir_bruteforce_ips"] += len(brute_ips)
+        for ip in brute_ips:
+            key = (ip, domain)
+            rec = ip_stats.get(key)
+            if rec is None:
+                rec = {
+                    "ip": ip,
+                    "site": domain,
+                    "count": site_403_404_by_ip[ip],
+                    "types": {"dir_scan"},
+                    "last_target": f"{site_403_404_by_ip[ip]}x 403/404",
+                    "last_status": "404",
+                }
+                ip_stats[key] = rec
+            else:
+                rec["types"].add("dir_scan")
+
+        by_site[domain] = {
+            "sample_lines": parsed_count,
+            "xmlrpc": site_counts["xmlrpc"],
+            "xmlrpc_post": site_counts["xmlrpc_post"],
+            "xmlrpc_200": site_counts["xmlrpc_200"],
+            "wp_login": site_counts["wp_login"],
+            "wp_login_post": site_counts["wp_login_post"],
+            "user_enum": site_counts["user_enum"],
+            "wp_cron": site_counts["wp_cron"],
+            "scans": site_counts["scans"],
+            "dir_brute_ips": len(brute_ips),
+            "blind_attacks": site_counts["blind_attacks"],
+            "blind_sqli": site_counts["blind_sqli"],
+            "blind_rce": site_counts["blind_rce"],
+            "lfi_traversal": site_counts["lfi_traversal"],
+            "ssrf_xxe_ssti": site_counts["ssrf_xxe_ssti"],
+            "xss": site_counts["xss"],
+            "suspicious_200": site_counts["suspicious_200"],
+        }
+
+    top_attackers = sorted(
+        ip_stats.values(),
+        key=lambda item: item["count"],
+        reverse=True,
+    )[:12]
+    for item in top_attackers:
+        item["types"] = sorted(item["types"])
+
+    # Keep most recent events cleanly bounded
+    recent_events = recent_events[-30:][::-1]
+    suspicious_200_events = suspicious_200_events[-20:][::-1]
+
+    return {
+        "window_lines": WEB_LINES,
+        "window_hours": LOG_WINDOW_HOURS,
+        "totals": {
+            "xmlrpc": totals["xmlrpc"],
+            "xmlrpc_post": totals["xmlrpc_post"],
+            "xmlrpc_200": totals["xmlrpc_200"],
+            "wp_login": totals["wp_login"],
+            "wp_login_post": totals["wp_login_post"],
+            "user_enum": totals["user_enum"],
+            "wp_cron_abuse": totals["wp_cron_abuse"],
+            "scans": totals["scans"],
+            "scanner_ua": totals["scanner_ua"],
+            "sensitive_probes": totals["sensitive_probes"],
+            "webshell_probes": totals["webshell_probes"],
+            "dir_bruteforce_ips": totals["dir_bruteforce_ips"],
+            "blind_attacks": totals["blind_attacks"],
+            "blind_sqli": totals["blind_sqli"],
+            "blind_rce": totals["blind_rce"],
+            "lfi_traversal": totals["lfi_traversal"],
+            "ssrf_xxe_ssti": totals["ssrf_xxe_ssti"],
+            "xss": totals["xss"],
+            "suspicious_200": totals["suspicious_200"],
+        },
+        "by_site": by_site,
+        "top_attackers": top_attackers,
+        "recent_events": recent_events,
+        "suspicious_200_events": suspicious_200_events,
+    }
+
 
 # ---------------------------------------------------------------------------
 # Main
@@ -895,6 +1886,8 @@ def atomic_write(path, content):
 
 def collect():
     now = dt.datetime.now().astimezone()
+    collector_errors = []
+    discovered_wp = discover_wp_sites()
 
     data = {
         "host": hostname(),
@@ -904,63 +1897,64 @@ def collect():
         "load": load_average(),
         "cpus": cpu_count(),
         "uptime_s": uptime_s(),
-        "services": services(),
-        "ports": listening_ports(),
-        "ufw": ufw(),
-        "f2b": fail2ban(),
-        "ssh": ssh_stats(now),
-        "last_login": last_login(),
-        "mail": mail_stats(now),
-        "web": web_stats(),
-        "top": top_procs(),
+        "services": {},
+        "ports": [],
+        "ufw": {"status": "unknown", "rules": []},
+        "f2b": {"status": "unknown", "current": 0, "total": 0, "ips": []},
+        "ssh": {"fail_24h": 0, "top_src": [], "top_users": []},
+        "last_login": None,
+        "mail": {
+            "sent": 0, "received": 0, "imap_login": 0, "deferred": 0,
+            "bounced": 0, "rejected": 0, "queue": 0, "maildrop": 0, "top_senders": [],
+        },
+        "web": {},
+        "top": [],
+        "wordpress": {"sites": [], "summary": {}},
+        "wp_attacks": {"totals": {}, "by_site": {}, "top_attackers": [], "recent_events": [], "suspicious_200_events": []},
     }
 
+    steps = [
+        ("services", services),
+        ("ports", listening_ports),
+        ("ufw", ufw),
+        ("f2b", fail2ban),
+        ("ssh", lambda: ssh_stats(now)),
+        ("last_login", last_login),
+        ("mail", lambda: mail_stats(now)),
+        ("web", web_stats),
+        ("top", top_procs),
+        ("wordpress", lambda: wp_security_audit(discovered_wp)),
+        ("wp_attacks", lambda: web_attack_indicators(discovered_wp)),
+    ]
+
+    for key, fn in steps:
+        try:
+            data[key] = fn()
+        except Exception as exc:
+            collector_errors.append(f"{key}: {exc}")
+
+    data["collector_errors"] = collector_errors
     data["problems"] = build_problems(data)
+    if collector_errors:
+        data["problems"].append([
+            "warn",
+            f"خطا در ماژول‌های جمع‌آورنده: {', '.join(collector_errors[:3])}",
+        ])
     return data
 
 
 def main():
-    # flock prevents overlapping cron executions.
     LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-
-    try:
-        lock_handle = open(LOCK_FILE, "w", encoding="ascii")
-    except OSError:
-        # Do not run without the lock; overlapping root collectors are unsafe.
-        return 1
-
-    try:
+    with open(LOCK_FILE, "w", encoding="utf-8") as lock_handle:
         try:
-            fcntl.flock(
-                lock_handle.fileno(),
-                fcntl.LOCK_EX | fcntl.LOCK_NB,
-            )
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            print("collector already running", file=sys.stderr)
             return 0
 
         data = collect()
-        serialized = json.dumps(
-            data,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        atomic_write(OUT_FILE, serialized)
-        return 0
-
-    except Exception as exc:
-        # Never overwrite a previously good status.json with partial data.
-        # Log a short error to stderr / cron mail.
-        print(
-            f"security-collector: {type(exc).__name__}: {exc}",
-            file=__import__("sys").stderr,
-        )
-        return 1
-
-    finally:
-        try:
-            lock_handle.close()
-        except OSError:
-            pass
+        atomic_write(OUT_FILE, data)
+    return 0
 
 
 if __name__ == "__main__":
