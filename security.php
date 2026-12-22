@@ -42,6 +42,11 @@ function getDb() {
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
             UNIQUE KEY (mac)
         )");
+
+        // 90-day data retention policy
+        $pdo->exec("DELETE FROM mikrotik_metrics WHERE created_at < (NOW() - INTERVAL 90 DAY)");
+        $pdo->exec("DELETE FROM mt_local_v2_reports WHERE received_at < UNIX_TIMESTAMP(NOW() - INTERVAL 90 DAY)");
+        $pdo->exec("DELETE FROM mt_local_v2_events WHERE seen_at < UNIX_TIMESTAMP(NOW() - INTERVAL 90 DAY)");
     }
     return $pdo;
 }
@@ -444,17 +449,24 @@ header h1{margin:0;font-size:14px;color:#1e3a5f;display:flex;align-items:center;
 .nav-btn{text-decoration:none;padding:4px 12px;border-radius:4px;font-weight:bold;font-size:11px;color:#4b5563;background:#f3f4f6;border:1px solid #d1d5db}
 .nav-btn.active{background:#1e3a5f;color:#fff;border-color:#1e3a5f}
 .btn-out{text-decoration:none;padding:3px 8px;border-radius:4px;font-size:11px;color:#991b1b;background:#fef2f2;border:1px solid #fecaca}
-main{flex:1;min-height:0;display:grid;gap:8px;padding:8px;grid-template-columns:repeat(12,minmax(0,1fr));grid-template-rows:auto minmax(0,1fr) minmax(0,1fr)}
+main{flex:1;min-height:0;overflow-y:auto;display:grid;gap:8px;padding:8px;grid-template-columns:repeat(12,minmax(0,1fr));grid-template-rows:auto minmax(185px,auto) minmax(185px,auto) auto}
 .card{background:#fff;border:1px solid #d6dce5;border-radius:5px;padding:8px 10px;min-height:0;overflow:auto}
-.card h2{margin:0 0 6px;font-size:12px;color:#1e3a5f;border-bottom:1px solid #e5e9f0;padding-bottom:4px;display:flex;justify-content:space-between}
+.card h2{margin:0 0 6px;font-size:12px;color:#1e3a5f;border-bottom:1px solid #e5e9f0;padding-bottom:4px;display:flex;justify-content:space-between;align-items:center}
 .c12{grid-column:span 12}.c8{grid-column:span 8}.c6{grid-column:span 6}.c4{grid-column:span 4}
 .m{margin-bottom:6px}.mh{display:flex;justify-content:space-between;font-size:11px;color:#374151}
 .track{height:6px;background:#e5e9f0;border-radius:4px;overflow:hidden;margin-top:2px}
 .track i{display:block;height:100%}
 .res{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
 .kpi{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:6px}
+.kpi.kpi6{grid-template-columns:repeat(6,minmax(0,1fr))}
 .kpi div{background:#f5f7fa;border:1px solid #e5e9f0;border-radius:4px;padding:4px;text-align:center;font-size:11px}
 .kpi b{display:block;font-size:16px;color:#1e3a5f}
+.wp-split{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.wp-box{background:#f9fafb;border:1px solid #e5e9f0;border-radius:4px;padding:6px 8px}
+.wp-box h3{margin:0 0 6px;font-size:11px;color:#1e3a5f}
+.wp-scroll{max-height:220px;overflow:auto;margin-top:4px}
+details.wp-det{margin-top:6px;border-top:1px dashed #e5e9f0;padding-top:4px}
+details.wp-det summary{cursor:pointer;color:#1e3a5f;font-weight:bold;font-size:11px}
 .pill{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;margin:2px;border:1px solid}
 .ok{background:#ecfdf3;color:#166534;border-color:#bbf7d0}
 .bad{background:#fef2f2;color:#991b1b;border-color:#fecaca}
@@ -470,9 +482,10 @@ code{direction:ltr;unicode-bidi:embed;font-size:11px;color:#1e3a5f}
 .sub{font-size:11px;color:#6b7280;margin:4px 0 2px}
 @media(max-width:900px){
   body{height:auto;overflow:auto}
-  main{grid-template-columns:1fr;grid-template-rows:none}
+  main{grid-template-columns:1fr;grid-template-rows:none;overflow:visible}
   .card,.c12,.c8,.c6,.c4{grid-column:1/-1;overflow:visible}
-  .res{grid-template-columns:1fr 1fr}
+  .res,.wp-split{grid-template-columns:1fr}
+  .kpi.kpi6{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 <?php if ($active_tab !== 'vps'): ?>
 #mt-local{display:block;overflow:auto}
@@ -600,6 +613,247 @@ $ll = $d['last_login'] ?? null;
   foreach($d['top'] as $t) echo "<tr><td><code>".e($t['name'])."</code></td><td>".e($t['user'])."</td><td>".(int)$t['mb']." MB</td><td><span class='track' style='width:60px;display:inline-block'><i style='width:".pct($t['mb'],$mx)."%;background:#3b82f6'></i></span></td></tr>"; ?>
   </table>
 </section>
+
+<?php
+$wp = $d['wordpress'] ?? null;
+$wpAtk = $d['wp_attacks'] ?? null;
+$wpSites = is_array($wp['sites'] ?? null) ? $wp['sites'] : [];
+$wpSum = is_array($wp['summary'] ?? null) ? $wp['summary'] : [];
+$atkTot = is_array($wpAtk['totals'] ?? null) ? $wpAtk['totals'] : [];
+$atkBySite = is_array($wpAtk['by_site'] ?? null) ? $wpAtk['by_site'] : [];
+$topAtkIps = is_array($wpAtk['top_attackers'] ?? null) ? $wpAtk['top_attackers'] : [];
+$recentAtk = is_array($wpAtk['recent_events'] ?? null) ? $wpAtk['recent_events'] : [];
+$susp200 = is_array($wpAtk['suspicious_200_events'] ?? null) ? $wpAtk['suspicious_200_events'] : [];
+$f2bSet = array_flip($d['f2b']['ips'] ?? []);
+
+$intrusionCount = (int)($wpSum['total_upload_phps'] ?? 0)
+    + (int)($wpSum['total_webshell_hits'] ?? 0)
+    + (int)($wpSum['total_core_issues'] ?? 0)
+    + (int)($atkTot['suspicious_200'] ?? 0);
+$hasWpCrit = $intrusionCount > 0 || (int)($wpSum['crit_sites'] ?? 0) > 0;
+$hasWpWarn = (int)($wpSum['warn_sites'] ?? 0) > 0
+    || (int)($atkTot['xmlrpc_200'] ?? 0) > 0
+    || (int)($atkTot['xmlrpc_post'] ?? 0) > 0
+    || (int)($atkTot['blind_attacks'] ?? 0) > 0
+    || (int)($atkTot['scans'] ?? 0) > 0;
+$wpBadge = $wp === null && $wpAtk === null
+    ? pill('نیازمند اجرای collector جدید', 'warn')
+    : ($hasWpCrit ? pill('هشدار نفوذ / وضعیت بحرانی', 'bad')
+    : ($hasWpWarn ? pill('حمله/اسکن ثبت شده — نیازمند بررسی', 'warn')
+    : pill('امن و عادی', 'ok')));
+?>
+<section class="card c12" style="grid-row:4">
+  <h2><span>🛡️ بررسی امنیت سایت‌های وردپرسی، نفوذ، اسکن و حملات کور</span><span><?=$wpBadge?></span></h2>
+  <?php if ($wp === null && $wpAtk === null): ?>
+    <div class="prob warn">داده‌های بخش وردپرس در <code>status.json</code> وجود ندارد؛ نسخهٔ جدید <code>collector.py</code> را روی سرور مستقر و اجرا کنید.</div>
+  <?php else: ?>
+    <div class="kpi kpi6">
+      <div><b><?=(int)($wpSum['site_count'] ?? count($wpSites))?></b>سایت وردپرسی</div>
+      <div><b><?=(int)($atkTot['xmlrpc'] ?? 0)?></b>درخواست XML-RPC (POST: <?=(int)($atkTot['xmlrpc_post'] ?? 0)?> / 200: <?=(int)($atkTot['xmlrpc_200'] ?? 0)?>)</div>
+      <div><b><?=(int)($atkTot['wp_login'] ?? 0) + (int)($atkTot['user_enum'] ?? 0) + (int)($atkTot['wp_cron_abuse'] ?? 0)?></b>ورود / Enum / Cron</div>
+      <div><b><?=(int)($atkTot['scans'] ?? 0)?></b>اسکن و پویش (<?=(int)($atkTot['dir_bruteforce_ips'] ?? 0)?> IP)</div>
+      <div><b><?=(int)($atkTot['blind_attacks'] ?? 0)?></b>حمله کور (SQLi/RCE/LFI/XSS)</div>
+      <div><b style="color:<?=$intrusionCount > 0 ? '#dc2626' : '#16a34a'?>"><?=$intrusionCount?></b>نشانه نفوذ / پاسخ ۲۰۰ خطرناک</div>
+    </div>
+
+    <?php if ($susp200): ?>
+      <div class="prob crit"><b>هشدار فوری نفوذ:</b> به <?=(int)count($susp200)?> درخواست مشکوک (حمله کور، وب‌شل یا فایل حساس) پاسخ HTTP 200 داده شده است!</div>
+      <div class="wp-scroll">
+        <table>
+          <tr><th>ساعت</th><th>سایت</th><th>IP مهاجم</th><th>متد</th><th>دسته</th><th>مسیر درخواست</th></tr>
+          <?php foreach ($susp200 as $ev): ?>
+            <tr>
+              <td><bdi><?=e($ev['time'] ?? '')?></bdi></td>
+              <td><code><?=e($ev['site'] ?? '')?></code></td>
+              <td><code><?=e($ev['ip'] ?? '')?></code></td>
+              <td><code><?=e($ev['method'] ?? '')?></code></td>
+              <td><?=pill($ev['category'] ?? '', 'bad')?></td>
+              <td><code><?=e($ev['target'] ?? '')?></code></td>
+            </tr>
+          <?php endforeach; ?>
+        </table>
+      </div>
+    <?php endif; ?>
+
+    <div class="wp-split">
+      <div class="wp-box">
+        <h3>🔍 وضعیت امنیت و یکپارچگی سایت‌های وردپرسی</h3>
+        <?php if (!$wpSites): ?>
+          <p class="sub">هیچ نصب وردپرسی در مسیرهای وب سرور شناسایی نشد.</p>
+        <?php else: ?>
+          <table>
+            <tr><th>سایت</th><th>نسخه</th><th>هسته</th><th>PHP در Uploads/ریشه</th><th>وب‌شل / ۲۴ساعت</th><th>ادمین / آپدیت</th><th>تنظیمات</th></tr>
+            <?php foreach ($wpSites as $s):
+              $st = $s['status'] ?? 'ok';
+              $stCls = $st === 'crit' ? 'bad' : ($st === 'warn' ? 'warn' : 'ok');
+              $cs = $s['core_integrity'] ?? 'unavailable';
+              $csPill = $cs === 'ok' ? pill('سالم', 'ok')
+                : ($cs === 'modified' ? pill('تغییریافته!', 'bad')
+                : ($cs === 'unavailable' ? pill('بدون WP-CLI', 'warn') : pill('نامشخص', 'warn')));
+              $upCnt = count($s['upload_phps'] ?? []);
+              $unkCnt = count($s['unknown_root_phps'] ?? []);
+              $wsCnt = count($s['webshell_hits'] ?? []);
+              $recCnt = (int)($s['recent_phps_24h_count'] ?? 0);
+              $h = $s['hardening'] ?? [];
+              $cfgIssues = [];
+              if (empty($h['disallow_file_edit'])) $cfgIssues[] = 'ویرایشگر باز';
+              if (!empty($h['wp_debug'])) $cfgIssues[] = 'WP_DEBUG';
+              if (!empty($h['config_world_readable'])) $cfgIssues[] = 'دسترسی باز config';
+              if (!empty($h['debug_log_exposed'])) $cfgIssues[] = 'debug.log';
+              if (!empty($h['backup_files_exposed'])) $cfgIssues[] = count($h['backup_files_exposed']) . ' بکاپ';
+            ?>
+            <tr>
+              <td><code><?=e($s['domain'] ?? '')?></code> <?=pill($st === 'crit' ? 'بحرانی' : ($st === 'warn' ? 'هشدار' : 'امن'), $stCls)?></td>
+              <td><bdi><?=e($s['wp_version'] ?? '?')?></bdi></td>
+              <td><?=$csPill?></td>
+              <td>
+                <?=$upCnt > 0 ? pill("uploads: $upCnt", 'bad') : pill('uploads: 0', 'ok')?>
+                <?=$unkCnt > 0 ? pill("ریشه: $unkCnt", 'warn') : ''?>
+              </td>
+              <td>
+                <?=$wsCnt > 0 ? pill("وب‌شل: $wsCnt", 'bad') : pill('وب‌شل: 0', 'ok')?>
+                <span class="mut">(تغییر ۲۴ساعت: <?=$recCnt?>)</span>
+              </td>
+              <td>
+                <bdi><?=(int)($s['admin_count'] ?? 0)?></bdi> ادمین
+                <?php if (!empty($s['recent_admins'])) echo pill('جدید: ' . count($s['recent_admins']), 'bad'); ?>
+                · <bdi><?=(int)($s['plugin_updates'] ?? 0) + (int)($s['theme_updates'] ?? 0)?></bdi> آپدیت
+              </td>
+              <td><?=$cfgIssues ? pill(implode('، ', $cfgIssues), 'warn') : pill('مناسب', 'ok')?></td>
+            </tr>
+            <?php endforeach; ?>
+          </table>
+
+          <?php
+          $hasDetails = false;
+          foreach ($wpSites as $s) {
+              if (!empty($s['upload_phps']) || !empty($s['webshell_hits']) || !empty($s['core_modified_files'])
+                  || !empty($s['unknown_root_phps']) || !empty($s['recent_phps_24h'])
+                  || !empty($s['plugin_update_names']) || !empty($s['hardening']['backup_files_exposed'])
+                  || !empty($s['admin_users'])) {
+                  $hasDetails = true;
+                  break;
+              }
+          }
+          if ($hasDetails):
+          ?>
+          <details class="wp-det">
+            <summary>جزئیات فایل‌های مشکوک، تغییرات اخیر، ادمین‌ها و افزونه‌های نیازمند آپدیت</summary>
+            <div class="wp-scroll">
+              <?php foreach ($wpSites as $s): ?>
+                <p class="sub"><b><code><?=e($s['domain'] ?? '')?></code></b> (مسیر: <code><?=e($s['path'] ?? '')?></code> · مالک: <code><?=e($s['owner'] ?? '')?></code> · دسترسی config: <code><?=e($s['hardening']['config_perms'] ?? '-')?></code>)</p>
+                <?php if (!empty($s['webshell_hits'])): ?>
+                  <div class="prob crit">الگوی بک‌دور/وب‌شل: <?php foreach ($s['webshell_hits'] as $w) echo '<code>' . e(($w['file'] ?? '') . ' [' . ($w['rule'] ?? '') . ']') . '</code> '; ?></div>
+                <?php endif; ?>
+                <?php if (!empty($s['upload_phps'])): ?>
+                  <div class="prob crit">فایل PHP در uploads: <code><?=e(implode(', ', $s['upload_phps']))?></code></div>
+                <?php endif; ?>
+                <?php if (!empty($s['core_modified_files'])): ?>
+                  <div class="prob crit">هسته تغییریافته: <code><?=e(implode(' | ', $s['core_modified_files']))?></code></div>
+                <?php endif; ?>
+                <?php if (!empty($s['unknown_root_phps'])): ?>
+                  <div class="prob warn">فایل PHP غیراستاندارد در ریشه: <code><?=e(implode(', ', $s['unknown_root_phps']))?></code></div>
+                <?php endif; ?>
+                <?php if (!empty($s['hardening']['backup_files_exposed'])): ?>
+                  <div class="prob warn">فایل حساس/بکاپ در ریشه: <code><?=e(implode(', ', $s['hardening']['backup_files_exposed']))?></code></div>
+                <?php endif; ?>
+                <?php if (!empty($s['recent_phps_24h'])): ?>
+                  <p class="sub">PHP تغییریافته در ۲۴ ساعت اخیر: <code><?=e(implode(', ', array_slice($s['recent_phps_24h'], 0, 15)))?></code><?=count($s['recent_phps_24h']) > 15 ? ' ...' : ''?></p>
+                <?php endif; ?>
+                <?php if (!empty($s['admin_users'])): ?>
+                  <p class="sub">اکانت‌های ادمین: <code><?=e(implode(', ', $s['admin_users']))?></code></p>
+                <?php endif; ?>
+                <?php if (!empty($s['plugin_update_names'])): ?>
+                  <p class="sub">افزونه‌های نیازمند آپدیت: <code><?=e(implode(', ', $s['plugin_update_names']))?></code></p>
+                <?php endif; ?>
+              <?php endforeach; ?>
+            </div>
+          </details>
+          <?php endif; ?>
+        <?php endif; ?>
+      </div>
+
+      <div class="wp-box">
+        <h3>⚔️ حملات XML-RPC، اسکن‌ها و حملات کور (۲۰ هزار درخواست آخر)</h3>
+        <?php if ($atkBySite): ?>
+          <table>
+            <tr><th>سایت</th><th>XML-RPC (POST/200)</th><th>ورود / Enum / Cron</th><th>اسکن و کشف</th><th>حملات کور</th><th>۲۰۰ مشکوک</th></tr>
+            <?php foreach ($atkBySite as $dom => $st): ?>
+              <tr>
+                <td><code><?=e($dom)?></code></td>
+                <td>
+                  <bdi><?=(int)($st['xmlrpc'] ?? 0)?></bdi>
+                  <span class="mut">(<?=(int)($st['xmlrpc_post'] ?? 0)?> /</span>
+                  <span style="color:<?=((int)($st['xmlrpc_200'] ?? 0) > 0) ? '#dc2626;font-weight:bold' : '#6b7280'?>"><?=(int)($st['xmlrpc_200'] ?? 0)?></span><span class="mut">)</span>
+                </td>
+                <td><bdi><?=(int)($st['wp_login'] ?? 0)?></bdi> / <bdi><?=(int)($st['user_enum'] ?? 0)?></bdi> / <bdi><?=(int)($st['wp_cron'] ?? 0)?></bdi></td>
+                <td><bdi><?=(int)($st['scans'] ?? 0)?></bdi> <span class="mut">(<?=(int)($st['dir_brute_ips'] ?? 0)?> IP)</span></td>
+                <td><bdi><?=(int)($st['blind_attacks'] ?? 0)?></bdi></td>
+                <td><?=(int)($st['suspicious_200'] ?? 0) > 0 ? pill((string)$st['suspicious_200'], 'bad') : '0'?></td>
+              </tr>
+            <?php endforeach; ?>
+          </table>
+        <?php else: ?>
+          <p class="sub">لاگ دسترسی سایت‌ها یافت نشد یا درخواست ثبت نشده است.</p>
+        <?php endif; ?>
+
+        <p class="sub">تفکیک حملات کور و اسکن‌ها:</p>
+        <div class="tag-list">
+          <?=pill('Blind SQLi: ' . (int)($atkTot['blind_sqli'] ?? 0), ((int)($atkTot['blind_sqli'] ?? 0) > 0 ? 'bad' : 'ok'))?>
+          <?=pill('Blind RCE: ' . (int)($atkTot['blind_rce'] ?? 0), ((int)($atkTot['blind_rce'] ?? 0) > 0 ? 'bad' : 'ok'))?>
+          <?=pill('LFI / Traversal: ' . (int)($atkTot['lfi_traversal'] ?? 0), ((int)($atkTot['lfi_traversal'] ?? 0) > 0 ? 'warn' : 'ok'))?>
+          <?=pill('SSRF/XXE/Log4Shell: ' . (int)($atkTot['ssrf_xxe_ssti'] ?? 0), ((int)($atkTot['ssrf_xxe_ssti'] ?? 0) > 0 ? 'bad' : 'ok'))?>
+          <?=pill('XSS: ' . (int)($atkTot['xss'] ?? 0), ((int)($atkTot['xss'] ?? 0) > 0 ? 'warn' : 'ok'))?>
+          <?=pill('اسکنر UA: ' . (int)($atkTot['scanner_ua'] ?? 0), ((int)($atkTot['scanner_ua'] ?? 0) > 0 ? 'warn' : 'ok'))?>
+          <?=pill('فایل حساس: ' . (int)($atkTot['sensitive_probes'] ?? 0), ((int)($atkTot['sensitive_probes'] ?? 0) > 0 ? 'warn' : 'ok'))?>
+          <?=pill('پویش وب‌شل: ' . (int)($atkTot['webshell_probes'] ?? 0), ((int)($atkTot['webshell_probes'] ?? 0) > 0 ? 'warn' : 'ok'))?>
+        </div>
+
+        <?php if ($topAtkIps): ?>
+          <p class="sub">مهاجمان و اسکنرهای پرتکرار:</p>
+          <div class="wp-scroll">
+            <table>
+              <tr><th>IP</th><th>سایت</th><th>تعداد</th><th>نوع حملات</th><th>وضعیت Fail2ban</th></tr>
+              <?php foreach (array_slice($topAtkIps, 0, 8) as $atk):
+                $aip = (string)($atk['ip'] ?? '');
+                $banned = isset($f2bSet[$aip]);
+              ?>
+                <tr>
+                  <td><code><?=e($aip)?></code></td>
+                  <td><code><?=e($atk['site'] ?? '')?></code></td>
+                  <td><b><?=(int)($atk['count'] ?? 0)?></b></td>
+                  <td><code><?=e(implode(', ', $atk['types'] ?? []))?></code></td>
+                  <td><?=$banned ? pill('مسدود در f2b', 'ok') : pill('بلاک‌نشده', 'warn')?></td>
+                </tr>
+              <?php endforeach; ?>
+            </table>
+          </div>
+        <?php endif; ?>
+
+        <?php if ($recentAtk): ?>
+          <details class="wp-det">
+            <summary>آخرین رخدادهای حمله XML-RPC، اسکن و حمله کور (حداکثر ۳۰ مورد)</summary>
+            <div class="wp-scroll">
+              <table>
+                <tr><th>ساعت</th><th>سایت</th><th>IP</th><th>کد</th><th>دسته</th><th>مسیر</th></tr>
+                <?php foreach ($recentAtk as $ev): ?>
+                  <tr>
+                    <td><bdi><?=e($ev['time'] ?? '')?></bdi></td>
+                    <td><code><?=e($ev['site'] ?? '')?></code></td>
+                    <td><code><?=e($ev['ip'] ?? '')?></code></td>
+                    <td><bdi><?=e($ev['status'] ?? '')?></bdi></td>
+                    <td><code><?=e($ev['category'] ?? '')?></code></td>
+                    <td><code><?=e($ev['target'] ?? '')?></code></td>
+                  </tr>
+                <?php endforeach; ?>
+              </table>
+            </div>
+          </details>
+        <?php endif; ?>
+      </div>
+    </div>
+  <?php endif; ?>
+</section>
 </main>
 <?php endif; ?>
 
@@ -703,25 +957,53 @@ $table = static function ($headers, $rows, $empty = 'موردی در گزارش 
     <p class="sub">روز <bdi><?=e($local['start']->format('Y-m-d'))?></bdi> به وقت تهران. <b class="mt-rx">آبی: دریافت (RX)</b> · <b class="mt-tx">سبز: ارسال (TX)</b> · خاکستری: بدون نمونه یا با پوشش ناقص.</p>
     <?php if (!$coverage): ?><p class="prob warn">برای این رابط و روز، هنوز دو نمونهٔ متوالیِ معتبر وجود ندارد.</p><?php else: ?>
     <div class="mt-x" dir="ltr">
-      <svg viewBox="0 0 850 160" role="img" aria-label="نمودار دریافت و ارسال ساعتی؛ داده‌های دقیق‌تر در جدول زیر">
+    <svg viewBox="0 0 850 160" role="img" aria-label="نمودار ترافیک شبکه">
         <?php for ($j=0; $j<=4; $j++): $y=130-$j*28; ?>
-        <path d="M 78 <?=$y?> H 844" stroke="#e5e9f0"/><text x="74" y="<?=$y+4?>" text-anchor="end"><?=e($volume($max*$j/4))?></text>
+        <path d="M 78 <?=$y?> H 844" stroke="#e5e9f0"/>
+        <text x="74" y="<?=$y+4?>" text-anchor="end"><?=e($volume($max*$j/4))?></text>
         <?php endfor; ?>
-        <?php foreach ($hours as $h => [$rx, $tx, $sec]):
-          $x = 80 + 32*$h;
-          $partial = $sec < 3600;
-          $hour = sprintf('%02d:00', $h);
-          $readRx = $sec ? $volume($rx) : '—';
-          $readTx = $sec ? $volume($tx) : '—';
-          $chartRows[] = [$hour, $readRx, $readTx, $sec ? (int)round($sec/60) . ' دقیقه' : 'بدون نمونه']; ?>
-          <g><title><?=e($hour . ' | RX ' . $readRx . ' | TX ' . $readTx . ' | ' . $sec . ' s')?></title>
-          <?php if ($partial): ?><rect x="<?=$x?>" y="18" width="29" height="112" fill="#e5e9f0" opacity=".55"/><?php endif; ?>
-          <?php if ($sec): foreach ([$rx, $tx] as $i => $v): $height = round(112*$v/$max, 2); ?>
-            <rect class="<?=$i === 0 ? 'mt-rx' : 'mt-tx'?>" x="<?=$x+3+12*$i?>" y="<?=130-$height?>" width="10" height="<?=$height?>"/>
-          <?php endforeach; endif; ?>
-          <text x="<?=$x+14?>" y="147" text-anchor="middle"><?=sprintf('%02d', $h)?></text></g>
+        
+        <?php
+        $rx_pts = [];
+        $tx_pts = [];
+        $chartRows = [];
+        foreach ($hours as $h => [$rx, $tx, $sec]) {
+            $x = 80 + 32 * $h + 14;
+            $rx_h = round(112 * $rx / $max, 2);
+            $tx_h = round(112 * $tx / $max, 2);
+            $rx_pts[] = [$x, 130 - $rx_h];
+            $tx_pts[] = [$x, 130 - $tx_h];
+            
+            // Populate chartRows for the table below
+            $chartRows[] = [$h, $rx, $tx, $sec];
+        }
+        
+        if (!function_exists('build_spline')) {
+            function build_spline($pts) {
+                if (empty($pts)) return '';
+                $p = "M " . $pts[0][0] . " " . $pts[0][1];
+                for ($i = 0; $i < count($pts) - 1; $i++) {
+                    $x0 = $pts[$i][0]; $y0 = $pts[$i][1];
+                    $x1 = $pts[$i+1][0]; $y1 = $pts[$i+1][1];
+                    $cx = ($x0 + $x1) / 2;
+                    $p .= " C $cx $y0, $cx $y1, $x1 $y1";
+                }
+                return $p;
+            }
+        }
+        $rx_d = build_spline($rx_pts);
+        $tx_d = build_spline($tx_pts);
+        ?>
+        
+        <!-- Smooth Spline Curves -->
+        <path d="<?= $rx_d ?>" fill="none" stroke="#3b82f6" stroke-width="2.5" stroke-linecap="round"/>
+        <path d="<?= $tx_d ?>" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
+        
+        <!-- Points & Hours -->
+        <?php foreach ($hours as $h => [$rx, $tx, $sec]): $x = 80 + 32 * $h; ?>
+            <text x="<?=$x+14?>" y="147" text-anchor="middle" font-size="11" fill="#64748b"><?=sprintf('%02d', $h)?></text>
         <?php endforeach; ?>
-      </svg>
+    </svg>
     </div>
     <p>جمع در بازه‌های دارای نمونه: دریافت <bdi><?=$volume(array_sum(array_column($hours, 0)))?></bdi> · ارسال <bdi><?=$volume(array_sum(array_column($hours, 1)))?></bdi> · پوشش تقریبی: <?=(int)round($coverage/60)?> دقیقه</p>
     <details><summary>جدول ساعتی و میزان پوشش</summary><?php $table(['ساعت','دریافت','ارسال','پوشش'], $chartRows); ?></details>
