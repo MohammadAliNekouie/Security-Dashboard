@@ -27,38 +27,79 @@
 
 ## نصب و راه‌اندازی
 
-### ۱. آماده‌سازی دیتابیس (MariaDB)
-یک دیتابیس (مثلاً `c1security`) و کاربر اختصاصی ایجاد کنید. جداول مورد نیاز (`mikrotik_metrics`، `mikrotik_clients`، `mt_local_v2_reports` و `mt_local_v2_events`) به صورت خودکار در اولین اجرای `security.php` ساخته می‌شوند و داده‌های قدیمی‌تر از **۹۰ روز** به طور خودکار پاک‌سازی می‌شوند.
+### بخش اول: راه‌اندازی روی سرور لینوکس
 
-### ۲. پیکربندی و اجرای `collector.py`
-در ابتدای فایل `collector.py` مقادیر زیر را متناسب با سرور خود تنظیم کنید:
-- `OUT_DIR` و `OUT_FILE`: مسیر ذخیره فایل خروجی (پیش‌فرض: `/var/www/clients/client1/web2/private/status.json`)
+#### ۱. ساخت دیتابیس در MariaDB / MySQL
+وارد محیط MariaDB شوید و دیتابیس و کاربر اختصاصی بسازید:
+```sql
+CREATE DATABASE c1security CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER 'security_user'@'127.0.0.1' IDENTIFIED BY 'STRONG_PASSWORD';
+GRANT ALL PRIVILEGES ON c1security.* TO 'security_user'@'127.0.0.1';
+FLUSH PRIVILEGES;
+```
+> جداول مورد نیاز (`mikrotik_metrics`، `mikrotik_clients`، `mt_local_v2_reports` و `mt_local_v2_events`) در اولین اجرای `security.php` به صورت خودکار ساخته می‌شوند و داده‌های قدیمی‌تر از **۹۰ روز** به طور خودکار پاک‌سازی می‌شوند.
+
+#### ۲. نصب و تنظیم `collector.py`
+فایل `collector.py` را در مسیر دلخواه (مثلاً `/opt/security-monitor/collector.py`) قرار دهید و بخش تنظیمات ابتدای آن را ویرایش کنید:
+- `OUT_DIR` و `OUT_FILE`: مسیر ذخیره فایل خروجی (خارج از `public_html`، مثلاً `/var/www/clients/client1/web2/private/status.json`)
 - `SITES`: نام دامنه و مسیر `access.log` سایت‌ها
 - `SERVICES` و `SERVICE_POLICY`: لیست سرویس‌ها و سطح اهمیت (`required` یا `optional`)
 - `WP_SITE_PATHS`: در صورت نیاز، مسیر دستی سایت‌های وردپرس
 
-سپس اسکریپت را هر ۱ دقیقه در `crontab` کاربر `root` اجرا کنید:
+دسترسی اجرا بدهید و یک بار دستی تست کنید:
+```bash
+chmod +x /opt/security-monitor/collector.py
+python3 /opt/security-monitor/collector.py
+```
+سپس برای اجرای خودکار هر ۱ دقیقه، آن را به `crontab` کاربر `root` اضافه کنید (`crontab -e`):
 ```cron
-* * * * * /usr/bin/python3 /path/to/collector.py >/dev/null 2>&1
+* * * * * /usr/bin/python3 /opt/security-monitor/collector.py >/dev/null 2>&1
 ```
 
-### ۳. پیکربندی `security.php`
-فایل `security.php` را در مسیر وب سرور قرار دهید و ثابت‌های ابتدای فایل را تغییر دهید:
-- `ADMIN_USER` و `ADMIN_PASS`: نام کاربری و رمز عبور ورود به داشبورد
-- `API_TOKEN`: توکن احراز هویت برای دریافت داده از میکروتیک
-- `DB_HOST`، `DB_NAME`، `DB_USER`، `DB_PASS`: اطلاعات اتصال به MariaDB
-- مسیر `$JSON`: باید با `OUT_FILE` در `collector.py` یکسان باشد.
+#### ۳. نصب و تنظیم `security.php`
+فایل `security.php` را در ریشه وب‌سایت خود قرار دهید و ثابت‌های ابتدای فایل را ویرایش کنید:
+```php
+define('ADMIN_USER', 'admin');
+define('ADMIN_PASS', 'STRONG_ADMIN_PASSWORD');
+define('API_TOKEN', 'STRONG_RANDOM_API_TOKEN');
+
+define('DB_HOST', '127.0.0.1');
+define('DB_NAME', 'c1security');
+define('DB_USER', 'security_user');
+define('DB_PASS', 'STRONG_PASSWORD');
+```
+همچنین مسیر `$JSON` در فایل `security.php` را دقیقاً برابر با `OUT_FILE` در `collector.py` تنظیم کنید.
 
 > **تاریخچه ۲۴ ساعته منابع:** داشبورد به صورت خودکار داده‌های RAM، CPU و Swap را هر ۵ دقیقه در فایل `resource_history.json` (در کنار `status.json`) ذخیره می‌کند تا گراف ۲۴ ساعته رسم شود.
 
-### ۴. تنظیم اسکریپت میکروتیک (`send-security-metrics-v2-fixed.rsc`)
-در فایل `.rsc` متغیرهای زیر را ویرایش کرده و در روتر ایمپورت کنید:
+---
+
+### بخش دوم: راه‌اندازی روی روتر میکروتیک (RouterOS 7.5+)
+
+#### ۱. ویرایش اسکریپت
+فایل `send-security-metrics-v2-fixed.rsc` را باز کرده و متغیرهای ابتدای آن را متناسب با سرور و روتر خود تغییر دهید:
 - `endpoint`: آدرس کامل `security.php` (مثلاً `https://example.com/security.php`)
-- `apiToken`: برابر با مقدار `API_TOKEN` در `security.php`
-- `primaryWan` و `extraPort`: نام اینترفیس‌های WAN در روتر
+- `apiToken`: دقیقاً برابر با `API_TOKEN` در `security.php`
+- `primaryWan`: نام اینترفیس اصلی اینترنت (مثلاً `ether1` یا `ether3 - TDLTE`)
+- `extraPort`: نام اینترفیس دوم (در صورت وجود)
 - `blockList`: نام Address List مربوط به IPهای بلاک‌شده (پیش‌فرض: `blocked_attackers`)
 
-سپس اسکریپت را در `System -> Scheduler` با بازه دلخواه (مثلاً هر ۱ یا ۵ دقیقه) زمان‌بندی کنید.
+#### ۲. آپلود و اجرای اسکریپت در روتر
+فایل `.rsc` را از طریق WinBox (بخش `Files`) یا SCP روی روتر آپلود کنید و در ترمینال روتر دستور زیر را بزنید:
+```routeros
+/import file-name=send-security-metrics-v2-fixed.rsc
+```
+برای تست دستی و اطمینان از ارسال موفق به سرور:
+```routeros
+/system script run send-security-metrics-v2-test
+```
+> در صورت بروز خطا، لاگ روتر (`/log print`) را بررسی کنید.
+
+#### ۳. زمان‌بندی اجرای خودکار (Scheduler)
+برای ارسال خودکار متریک‌ها هر ۱ دقیقه، یک Scheduler در روتر بسازید:
+```routeros
+/system scheduler add name=send-security-metrics interval=1m on-event="/system script run send-security-metrics-v2-test" start-time=startup
+```
 
 ---
 
