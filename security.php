@@ -7,7 +7,7 @@ date_default_timezone_set('Asia/Tehran');
 // ========================================================
 define('ADMIN_USER', 'admin');
 define('ADMIN_PASS', 'admin');
-define('API_TOKEN', 'man1988');
+define('API_TOKEN', 'token');
 
 define('DB_HOST', '127.0.0.1');
 define('DB_NAME', 'c1security');
