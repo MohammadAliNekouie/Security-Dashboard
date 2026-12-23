@@ -1,7 +1,7 @@
 # RouterOS 7.5. Import creates a test script only; no firewall or scheduler changes.
 /system script add name=send-security-metrics-v2-test policy=read,test source={
     :local endpoint "https://yourwebsite/security.php";
-    :local apiToken "man1988";
+    :local apiToken "token";
     # The export puts ether3 in WAN; ether1 is also tracked, not labeled WAN.
     :local primaryWan "ether3 - TDLTE";
     :local extraPort "ether1 - 2nd Wifi Acp";
