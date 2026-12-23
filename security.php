@@ -296,19 +296,41 @@ function mtLoad() {
     $now = time();
     $details = json_decode($report['details'], true, 32, JSON_THROW_ON_ERROR);
     $ports = json_decode($report['ports'], true, 32, JSON_THROW_ON_ERROR);
-    $requested = $_GET['port'] ?? null;
-    $port = is_string($requested) && isset($ports[$requested]) ? $requested : $details['wan'];
+    $requested = $_GET['port'] ?? 'all';
+    $port = ($requested === 'all' || !is_string($requested) || !isset($ports[$requested])) ? 'all' : $requested;
     $day = $_GET['day'] ?? '';
     $days = is_string($day) && preg_match('/^[0-6]$/D', $day) ? (int)$day : 0;
     [$start, $end] = mtWindow($days, $now);
     $stmt = $db->prepare('SELECT received_at, uptime_s, ports FROM mt_local_v2_reports WHERE received_at BETWEEN ? AND ? ORDER BY received_at, metric_id');
     $stmt->execute([$start->getTimestamp() - 900, min($end->getTimestamp() + 900, $now)]);
-    $samples = [];
+    $allSamples = [];
+    if ($port === 'all') {
+        foreach ($ports as $pName => $_) $allSamples[$pName] = [];
+    } else {
+        $allSamples[$port] = [];
+    }
     while ($r = $stmt->fetch()) {
         $arr = json_decode($r['ports'], true, 32, JSON_THROW_ON_ERROR);
-        $samples[] = isset($arr[$port]) ? ['t' => (int)$r['received_at'], 'u' => (int)$r['uptime_s'], 'rx' => $arr[$port][0], 'tx' => $arr[$port][1]] : null;
+        foreach ($allSamples as $pName => $_) {
+            $allSamples[$pName][] = isset($arr[$pName]) ? ['t' => (int)$r['received_at'], 'u' => (int)$r['uptime_s'], 'rx' => $arr[$pName][0], 'tx' => $arr[$pName][1]] : null;
+        }
     }
-    $hours = mtHourly($samples, $start->getTimestamp(), min($end->getTimestamp(), $now));
+    $allHours = [];
+    foreach ($allSamples as $pName => $pSamples) {
+        $allHours[$pName] = mtHourly($pSamples, $start->getTimestamp(), min($end->getTimestamp(), $now));
+    }
+    if ($port === 'all') {
+        $hours = array_fill(0, 24, [0, 0, 0]);
+        foreach ($allHours as $pHours) {
+            foreach ($pHours as $h => [$rx, $tx, $sec]) {
+                $hours[$h][0] += $rx;
+                $hours[$h][1] += $tx;
+                $hours[$h][2] = max($hours[$h][2], $sec);
+            }
+        }
+    } else {
+        $hours = $allHours[$port];
+    }
     $stmt = $db->prepare('SELECT received_at, uptime_s, ports FROM mt_local_v2_reports WHERE metric_id < ? ORDER BY metric_id DESC LIMIT 1');
     $stmt->execute([$report['metric_id']]);
     $prev = $stmt->fetch();
@@ -332,7 +354,7 @@ function mtLoad() {
     $stmt = $db->prepare('SELECT seen_at, kind, source_ip, router_time, message FROM mt_local_v2_events WHERE seen_at >= ? ORDER BY seen_at DESC, event_key LIMIT 50');
     $stmt->execute([$from]);
     $events = $stmt->fetchAll();
-    return compact('base', 'report', 'details', 'ports', 'port', 'days', 'start', 'hours', 'rates', 'counts', 'sources', 'events', 'now');
+    return compact('base', 'report', 'details', 'ports', 'port', 'days', 'start', 'hours', 'allHours', 'rates', 'counts', 'sources', 'events', 'now');
 }
 
 // ========================================================
@@ -412,6 +434,15 @@ $d = is_readable($JSON) ? json_decode(file_get_contents($JSON), true) : null;
 
 // داده‌های میکروتیک فقط هنگام باز کردن تب شبکه داخلی بارگیری می‌شوند.
 $active_tab = $_GET['tab'] ?? 'vps';
+
+if (isset($_GET['download_report'])) {
+    header('Content-Type: application/json; charset=utf-8');
+    $fname = 'security-report-' . ($active_tab === 'local' ? 'mikrotik' : 'vps') . '-' . date('Y-m-d_H-i-s') . '.json';
+    header('Content-Disposition: attachment; filename="' . $fname . '"');
+    $payload = $active_tab === 'local' ? mtLoad() : $d;
+    echo json_encode(['tab' => $active_tab, 'generated_at' => date('c'), 'data' => $payload], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+    exit;
+}
 
 function e($s){ return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 function pct($a,$b){ return $b ? max(0, min(100, round($a/$b*100))) : 0; }
@@ -514,9 +545,10 @@ code{direction:ltr;unicode-bidi:embed;font-size:11px;color:#1e3a5f}
       <a href="?tab=local" class="nav-btn <?=($active_tab==='local'?'active':'')?>">🌐 شبکه داخلی (MikroTik)</a>
     </div>
   </div>
-  <div>
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <a href="?tab=<?=e($active_tab)?>&download_report=1<?= $active_tab === 'local' ? '&port='.urlencode($_GET['port'] ?? 'all').'&day='.urlencode($_GET['day'] ?? '0') : '' ?>" class="nav-btn" style="background:#0f766e;color:#fff;border-color:#0f766e">📥 دانلود گزارش (JSON)</a>
     <span class="mut">ساعت: <b dir="ltr"><?=date('H:i:s')?></b></span>
-    <a href="?logout=1" class="btn-out" style="margin-right:8px">خروج</a>
+    <a href="?logout=1" class="btn-out">خروج</a>
   </div>
 </header>
 
@@ -942,6 +974,7 @@ $table = static function ($headers, $rows, $empty = 'موردی در گزارش 
     <form class="mt-controls" method="get">
       <input type="hidden" name="tab" value="local">
       <label for="mt-port">رابط</label><select name="port" id="mt-port">
+        <option value="all" <?=$local['port'] === 'all' ? 'selected' : ''?>>همه رابط‌ها (تجمیعی)</option>
         <?php foreach ($local['ports'] as $name => $_): ?><option value="<?=e($name)?>" <?=(string)$name === $local['port'] ? 'selected' : ''?>><?=e($name)?></option><?php endforeach; ?>
       </select>
       <label for="mt-day">روز</label><select name="day" id="mt-day">
@@ -950,11 +983,32 @@ $table = static function ($headers, $rows, $empty = 'موردی در گزارش 
     </form>
     <?php
     $hours = $local['hours'];
+    $allHours = $local['allHours'] ?? [$local['port'] => $hours];
     $coverage = array_sum(array_column($hours, 2));
-    $max = max(1, max(array_column($hours, 0)), max(array_column($hours, 1)));
+    $palette = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16', '#f97316', '#6366f1'];
+    if ($local['port'] === 'all') {
+        $max = 1;
+        foreach ($allHours as $pHours) {
+            $max = max($max, max(array_column($pHours, 0)), max(array_column($pHours, 1)));
+        }
+    } else {
+        $max = max(1, max(array_column($hours, 0)), max(array_column($hours, 1)));
+    }
     $chartRows = [];
+    foreach ($hours as $h => [$rx, $tx, $sec]) {
+        $chartRows[] = [$h, $rx, $tx, $sec];
+    }
     ?>
+    <?php if ($local['port'] === 'all'): ?>
+    <p class="sub">روز <bdi><?=e($local['start']->format('Y-m-d'))?></bdi> به وقت تهران · خط پر: دریافت (RX) · خط‌چین: ارسال (TX)</p>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:6px;font-size:11px">
+      <?php $idx = 0; foreach ($allHours as $pName => $_): $c = $palette[$idx % count($palette)]; $idx++; ?>
+        <span style="display:inline-flex;align-items:center;gap:4px"><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:<?=$c?>"></i><code><?=e($pName)?></code></span>
+      <?php endforeach; ?>
+    </div>
+    <?php else: ?>
     <p class="sub">روز <bdi><?=e($local['start']->format('Y-m-d'))?></bdi> به وقت تهران. <b class="mt-rx">آبی: دریافت (RX)</b> · <b class="mt-tx">سبز: ارسال (TX)</b> · خاکستری: بدون نمونه یا با پوشش ناقص.</p>
+    <?php endif; ?>
     <?php if (!$coverage): ?><p class="prob warn">برای این رابط و روز، هنوز دو نمونهٔ متوالیِ معتبر وجود ندارد.</p><?php else: ?>
     <div class="mt-x" dir="ltr">
     <svg viewBox="0 0 850 160" role="img" aria-label="نمودار ترافیک شبکه">
@@ -964,20 +1018,6 @@ $table = static function ($headers, $rows, $empty = 'موردی در گزارش 
         <?php endfor; ?>
         
         <?php
-        $rx_pts = [];
-        $tx_pts = [];
-        $chartRows = [];
-        foreach ($hours as $h => [$rx, $tx, $sec]) {
-            $x = 80 + 32 * $h + 14;
-            $rx_h = round(112 * $rx / $max, 2);
-            $tx_h = round(112 * $tx / $max, 2);
-            $rx_pts[] = [$x, 130 - $rx_h];
-            $tx_pts[] = [$x, 130 - $tx_h];
-            
-            // Populate chartRows for the table below
-            $chartRows[] = [$h, $rx, $tx, $sec];
-        }
-        
         if (!function_exists('build_spline')) {
             function build_spline($pts) {
                 if (empty($pts)) return '';
@@ -991,13 +1031,31 @@ $table = static function ($headers, $rows, $empty = 'موردی در گزارش 
                 return $p;
             }
         }
-        $rx_d = build_spline($rx_pts);
-        $tx_d = build_spline($tx_pts);
+        if ($local['port'] === 'all') {
+            $idx = 0;
+            foreach ($allHours as $pName => $pHours) {
+                $c = $palette[$idx % count($palette)];
+                $idx++;
+                $rx_pts = []; $tx_pts = [];
+                foreach ($pHours as $h => [$rx, $tx, $sec]) {
+                    $x = 80 + 32 * $h + 14;
+                    $rx_pts[] = [$x, 130 - round(112 * $rx / $max, 2)];
+                    $tx_pts[] = [$x, 130 - round(112 * $tx / $max, 2)];
+                }
+                echo '<path d="' . build_spline($rx_pts) . '" fill="none" stroke="' . $c . '" stroke-width="2" stroke-linecap="round"/>';
+                echo '<path d="' . build_spline($tx_pts) . '" fill="none" stroke="' . $c . '" stroke-width="1.5" stroke-dasharray="4 3" stroke-linecap="round"/>';
+            }
+        } else {
+            $rx_pts = []; $tx_pts = [];
+            foreach ($hours as $h => [$rx, $tx, $sec]) {
+                $x = 80 + 32 * $h + 14;
+                $rx_pts[] = [$x, 130 - round(112 * $rx / $max, 2)];
+                $tx_pts[] = [$x, 130 - round(112 * $tx / $max, 2)];
+            }
+            echo '<path d="' . build_spline($rx_pts) . '" fill="none" stroke="#3b82f6" stroke-width="2.5" stroke-linecap="round"/>';
+            echo '<path d="' . build_spline($tx_pts) . '" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>';
+        }
         ?>
-        
-        <!-- Smooth Spline Curves -->
-        <path d="<?= $rx_d ?>" fill="none" stroke="#3b82f6" stroke-width="2.5" stroke-linecap="round"/>
-        <path d="<?= $tx_d ?>" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
         
         <!-- Points & Hours -->
         <?php foreach ($hours as $h => [$rx, $tx, $sec]): $x = 80 + 32 * $h; ?>
