@@ -586,7 +586,7 @@ $ll = $d['last_login'] ?? null;
   foreach($d['problems'] as [$lv,$tx]) echo "<div class='prob ".e($lv)."'>".e($tx)."</div>"; ?>
 </section>
 
-<section class="card c4" style="grid-row:2">
+<section class="card c4" style="grid-row:3">
   <h2>🔥 فایروال و پورت‌ها</h2>
   <p style="margin:0 0 4px">ufw: <?=pill($d['ufw']['status'] ?? '-', $ufwOk ? 'ok' : 'bad')?></p>
   <table>
@@ -596,7 +596,7 @@ $ll = $d['last_login'] ?? null;
   <code><?=e(implode(' ', $d['ports']))?></code>
 </section>
 
-<section class="card c4" style="grid-row:2">
+<section class="card c4" style="grid-row:3">
   <h2>🧩 سرویس‌ها و IPهای بلاک‌شده</h2>
   <div>
   <?php foreach($d['services'] as $s=>$st){ $c = $st==='active'?'ok':($st==='inactive'?'warn':'bad'); echo pill("$s • $st", $c); } ?>
@@ -607,7 +607,7 @@ $ll = $d['last_login'] ?? null;
   </div>
 </section>
 
-<section class="card c4" style="grid-row:2">
+<section class="card c4" style="grid-row:3">
   <h2>🕵️ حملات SSH (۲۴ ساعت)</h2>
   <div class="kpi" style="grid-template-columns:1fr"><div><b><?=(int)$d['ssh']['fail_24h']?></b>تلاش ناموفق</div></div>
   <table>
@@ -617,7 +617,87 @@ $ll = $d['last_login'] ?? null;
   <div><?php foreach($d['ssh']['top_users'] as [$u,$n]) echo pill("$u  $n",'warn'); ?></div>
 </section>
 
-<section class="card c4" style="grid-row:3">
+<section class="card c8" style="grid-row:2">
+  <h2>📈 گراف ۲۴ ساعته منابع سیستم (RAM / CPU / Swap)</h2>
+  <?php
+  $ramPct = pct($ramU, $m['total']);
+  $swapPct = pct($m['swap_used'], $m['swap_total']);
+  $cpuPct = min(100, pct($d['load'][0] ?? 0, max(1, (int)($d['cpus'] ?? 1))));
+  $histFile = dirname($JSON) . '/resource_history.json';
+  $hist = is_readable($histFile) ? (json_decode(@file_get_contents($histFile), true) ?: []) : [];
+  $nowTs = (int)($d['ts'] ?? time());
+  $cutoff = $nowTs - 86400;
+  $hist = array_values(array_filter($hist, fn($p) => is_array($p) && ($p['ts'] ?? 0) >= $cutoff));
+  $lastTs = $hist ? (int)($hist[count($hist)-1]['ts'] ?? 0) : 0;
+  if ($nowTs - $lastTs >= 300) {
+      $hist[] = ['ts' => $nowTs, 'ram' => $ramPct, 'cpu' => $cpuPct, 'swap' => $swapPct];
+      @file_put_contents($histFile, json_encode($hist, JSON_UNESCAPED_UNICODE));
+  }
+  $pts = $d['res_history'] ?? $hist;
+  if (count($pts) < 2) {
+      $pts = [
+          ['ts' => $nowTs - 86400, 'ram' => $ramPct, 'cpu' => $cpuPct, 'swap' => $swapPct],
+          ['ts' => $nowTs, 'ram' => $ramPct, 'cpu' => $cpuPct, 'swap' => $swapPct],
+      ];
+  }
+  $W = 640; $H = 170; $padL = 34; $padR = 10; $padT = 10; $padB = 24;
+  $pw = $W - $padL - $padR; $ph = $H - $padT - $padB;
+  $nPts = count($pts);
+  $mkPath = function($key) use ($pts, $nPts, $padL, $padT, $pw, $ph) {
+      $coords = [];
+      foreach ($pts as $i => $p) {
+          $x = $padL + ($nPts > 1 ? ($i / ($nPts - 1)) * $pw : $pw);
+          $v = max(0, min(100, (float)($p[$key] ?? 0)));
+          $y = $padT + $ph - ($v / 100) * $ph;
+          $coords[] = round($x, 1) . ',' . round($y, 1);
+      }
+      return 'M' . implode(' L', $coords);
+  };
+  ?>
+  <div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:8px;font-size:12px">
+    <span><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#3b82f6;margin-left:4px"></i>RAM: <b><?=$ramPct?>%</b></span>
+    <span><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#f59e0b;margin-left:4px"></i>CPU: <b><?=$cpuPct?>%</b></span>
+    <span><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#8b5cf6;margin-left:4px"></i>Swap: <b><?=$swapPct?>%</b></span>
+  </div>
+  <svg viewBox="0 0 <?=$W?> <?=$H?>" style="width:100%;height:auto;display:block">
+    <?php foreach ([0, 25, 50, 75, 100] as $gy):
+      $yy = $padT + $ph - ($gy / 100) * $ph; ?>
+      <line x1="<?=$padL?>" y1="<?=$yy?>" x2="<?=$W-$padR?>" y2="<?=$yy?>" stroke="#e5e7eb" stroke-width="1"/>
+      <text x="<?=$padL-5?>" y="<?=$yy+4?>" text-anchor="end" font-size="10" fill="#6b7280"><?=$gy?>%</text>
+    <?php endforeach; ?>
+    <path d="<?=$mkPath('ram')?>" fill="none" stroke="#3b82f6" stroke-width="2.2" stroke-linejoin="round"/>
+    <path d="<?=$mkPath('cpu')?>" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linejoin="round"/>
+    <path d="<?=$mkPath('swap')?>" fill="none" stroke="#8b5cf6" stroke-width="2.2" stroke-linejoin="round"/>
+    <text x="<?=$padL?>" y="<?=$H-6?>" font-size="10" fill="#6b7280">۲۴ ساعت قبل</text>
+    <text x="<?=$W-$padR?>" y="<?=$H-6?>" text-anchor="end" font-size="10" fill="#6b7280">اکنون</text>
+  </svg>
+</section>
+
+<section class="card c4" style="grid-row:4">
+  <h2>🌐 ۱۰ IP مهاجم برتر وب (هفته)</h2>
+  <?php
+  $webTopIps = [];
+  foreach (($d['wp_attacks']['top_attackers'] ?? []) as $atk) {
+      $ip = trim((string)($atk['ip'] ?? ''));
+      if ($ip === '') continue;
+      $webTopIps[$ip] = ($webTopIps[$ip] ?? 0) + (int)($atk['count'] ?? 0);
+  }
+  arsort($webTopIps);
+  $webTopIps = array_slice($webTopIps, 0, 10, true);
+  ?>
+  <?php if ($webTopIps): ?>
+    <table>
+      <tr><th>IP</th><th>تعداد حملات</th></tr>
+      <?php foreach ($webTopIps as $ip => $cnt): ?>
+        <tr><td><code><?=e($ip)?></code></td><td><b><?=(int)$cnt?></b></td></tr>
+      <?php endforeach; ?>
+    </table>
+  <?php else: ?>
+    <p class="mut">موردی ثبت نشده است.</p>
+  <?php endif; ?>
+</section>
+
+<section class="card c4" style="grid-row:4">
   <h2>✉️ ایمیل</h2>
   <div class="kpi">
     <?php $k=[['sent','ارسال'],['received','دریافت'],['imap_login','ورود IMAP'],['deferred','معوق'],['bounced','برگشتی'],['rejected','ردشده'],['queue','صف'],['maildrop','maildrop']];
@@ -629,7 +709,7 @@ $ll = $d['last_login'] ?? null;
   </table>
 </section>
 
-<section class="card c4" style="grid-row:3">
+<section class="card c4" style="grid-row:4">
   <h2>🌐 وب‌سایت‌ها (۲۰ هزار درخواست آخر)</h2>
   <table>
     <tr><th>سایت</th><th>درخواست</th><th>5xx</th><th>POST</th></tr>
@@ -638,7 +718,7 @@ $ll = $d['last_login'] ?? null;
   <p class="sub">جهش ناگهانی POST روی teslacnc.ir می‌تواند نشانه‌ی بازگشت بک‌دور باشد.</p>
 </section>
 
-<section class="card c4" style="grid-row:3">
+<section class="card c4" style="grid-row:2">
   <h2>🧠 پرمصرف‌ترین فرایندها</h2>
   <table>
   <?php $mx = max(1, $d['top'][0]['mb'] ?? 1);
@@ -674,7 +754,7 @@ $wpBadge = $wp === null && $wpAtk === null
     : ($hasWpWarn ? pill('حمله/اسکن ثبت شده — نیازمند بررسی', 'warn')
     : pill('امن و عادی', 'ok')));
 ?>
-<section class="card c12" style="grid-row:4">
+<section class="card c12" style="grid-row:5">
   <h2><span>🛡️ بررسی امنیت سایت‌های وردپرسی، نفوذ، اسکن و حملات کور</span><span><?=$wpBadge?></span></h2>
   <?php if ($wp === null && $wpAtk === null): ?>
     <div class="prob warn">داده‌های بخش وردپرس در <code>status.json</code> وجود ندارد؛ نسخهٔ جدید <code>collector.py</code> را روی سرور مستقر و اجرا کنید.</div>
