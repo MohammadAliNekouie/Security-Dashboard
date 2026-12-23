@@ -10,9 +10,9 @@ define('ADMIN_PASS', 'admin');
 define('API_TOKEN', 'token');
 
 define('DB_HOST', '127.0.0.1');
-define('DB_NAME', 'c1security');
-define('DB_USER', 'c1teslaiot');
-define('DB_PASS', 'xxy6dZH@V'); // در صورت نیاز پسورد را چک کنید
+define('DB_NAME', 'db_name');
+define('DB_USER', 'db_pass');
+define('DB_PASS', 'db_pass'); // در صورت نیاز پسورد را چک کنید
 
 // تابع اتصال امن به MariaDB و ساخت جداول خودکار
 function getDb() {
